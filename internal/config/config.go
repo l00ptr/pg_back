@@ -769,34 +769,80 @@ func ParseCli(args []string, defaultCfg string) (Options, []string, error) {
 	return opts, changed, nil
 }
 
+// globalDefaults lists every parameter allowed in the global section of the
+// configuration file with its default value, written as it would be in the
+// file. An empty value in the file means the default.
+var globalDefaults = map[string]string{
+	"bin_directory":             "",
+	"backup_directory":          "/var/backups/postgresql",
+	"backup_file_mode":          "0600",
+	"timestamp_format":          "rfc3339",
+	"host":                      "",
+	"port":                      "0",
+	"user":                      "",
+	"dbname":                    "",
+	"exclude_dbs":               "",
+	"include_dbs":               "",
+	"with_templates":            "false",
+	"dump_role_passwords":       "true",
+	"dump_only":                 "false",
+	"format":                    "custom",
+	"parallel_backup_jobs":      "1",
+	"compress_level":            "-1",
+	"jobs":                      "1",
+	"pause_timeout":             "3600",
+	"purge_older_than":          "30",
+	"purge_min_keep":            "0",
+	"checksum_algorithm":        "none",
+	"pre_backup_hook":           "",
+	"post_backup_hook":          "",
+	"pg_dump_options":           "",
+	"encrypt":                   "false",
+	"cipher_pass":               "",
+	"cipher_public_key":         "",
+	"cipher_private_key":        "",
+	"encrypt_keep_source":       "false",
+	"uniform_timestamp":         "false",
+	"upload":                    "none",
+	"upload_prefix":             "",
+	"delete_uploaded":           "false",
+	"purge_remote":              "false",
+	"b2_bucket":                 "",
+	"b2_key_id":                 "",
+	"b2_app_key":                "",
+	"b2_force_path":             "false",
+	"b2_concurrent_connections": "5",
+	"s3_region":                 "",
+	"s3_bucket":                 "",
+	"s3_endpoint":               "",
+	"s3_profile":                "",
+	"s3_key_id":                 "",
+	"s3_secret":                 "",
+	"s3_force_path":             "false",
+	"s3_tls":                    "true",
+	"sftp_host":                 "",
+	"sftp_port":                 "",
+	"sftp_user":                 "",
+	"sftp_password":             "",
+	"sftp_directory":            "",
+	"sftp_identity":             "",
+	"sftp_ignore_hostkey":       "false",
+	"gcs_bucket":                "",
+	"gcs_endpoint":              "",
+	"gcs_keyfile":               "",
+	"azure_container":           "",
+	"azure_account":             "",
+	"azure_key":                 "",
+	"azure_endpoint":            "blob.core.windows.net",
+}
+
 func validateConfigurationFile(cfg *ini.File) error {
 	s, _ := cfg.GetSection(ini.DefaultSection)
 
-	known_globals := []string{
-		"bin_directory", "backup_directory", "backup_file_mode", "timestamp_format", "host", "port", "user",
-		"dbname", "exclude_dbs", "include_dbs", "with_templates", "format",
-		"parallel_backup_jobs", "compress_level", "jobs", "pause_timeout",
-		"purge_older_than", "purge_min_keep", "checksum_algorithm", "pre_backup_hook",
-		"post_backup_hook", "encrypt", "cipher_pass", "cipher_public_key", "cipher_private_key",
-		"encrypt_keep_source", "upload", "purge_remote",
-		"b2_bucket", "b2_key_id", "b2_app_key", "b2_force_path",
-		"b2_concurrent_connections", "s3_region", "s3_bucket", "s3_endpoint",
-		"s3_profile", "s3_key_id", "s3_secret", "s3_force_path", "s3_tls", "sftp_host",
-		"sftp_port", "sftp_user", "sftp_password", "sftp_directory", "sftp_identity",
-		"sftp_ignore_hostkey", "gcs_bucket", "gcs_endpoint", "gcs_keyfile",
-		"azure_container", "azure_account", "azure_key", "azure_endpoint", "pg_dump_options",
-		"dump_role_passwords", "dump_only", "upload_prefix", "delete_uploaded", "uniform_timestamp",
-	}
-
-gkLoop:
 	for _, v := range s.KeyStrings() {
-		for _, c := range known_globals {
-			if v == c {
-				continue gkLoop
-			}
+		if _, ok := globalDefaults[v]; !ok {
+			return fmt.Errorf("unknown parameter in configuration file: %s", v)
 		}
-
-		return fmt.Errorf("unknown parameter in configuration file: %s", v)
 	}
 
 	subs := cfg.Sections()
@@ -826,6 +872,68 @@ gkLoop:
 	return nil
 }
 
+// globalConfig resolves the parameters of the global section of the
+// configuration file: the value from the file, or the default from
+// globalDefaults when it is empty or absent. The first
+// value that cannot be parsed is kept in err, so that all parameters can be
+// read in sequence and the error checked once.
+type globalConfig struct {
+	section *ini.Section
+	err     error
+}
+
+func (g *globalConfig) setErr(key string, err error) {
+	if g.err == nil {
+		g.err = fmt.Errorf("invalid value for %s: %w", key, err)
+	}
+}
+
+// str returns the value of key, or its default when the value is empty.
+func (g *globalConfig) str(key string) string {
+	if s := g.section.Key(key).String(); s != "" {
+		return s
+	}
+
+	return globalDefaults[key]
+}
+
+// boolean parses the value of key accepting the same input as ini.v1 does.
+func (g *globalConfig) boolean(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(g.str(key))) {
+	case "1", "t", "true", "y", "yes", "on":
+		return true
+	case "0", "f", "false", "n", "no", "off":
+		return false
+	}
+
+	g.setErr(key, fmt.Errorf("%q is not a boolean", g.str(key)))
+	return false
+}
+
+func (g *globalConfig) integer(key string) int {
+	i, err := strconv.Atoi(strings.TrimSpace(g.str(key)))
+	if err != nil {
+		g.setErr(key, fmt.Errorf("%q is not an integer", g.str(key)))
+	}
+
+	return i
+}
+
+// list splits the comma separated value of key.
+func (g *globalConfig) list(key string) []string {
+	s := g.str(key)
+	if s == "" {
+		return nil
+	}
+
+	items := strings.Split(s, ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+	}
+
+	return items
+}
+
 func LoadConfigurationFile(path string, l *logger.LevelLog) (Options, error) {
 	var format, mode, purgeKeep, purgeInterval string
 
@@ -846,77 +954,81 @@ func LoadConfigurationFile(path string, l *logger.LevelLog) (Options, error) {
 		return opts, fmt.Errorf("could not validate %s: %w", path, err)
 	}
 
-	s, _ := cfg.GetSection(ini.DefaultSection)
+	g := &globalConfig{section: cfg.Section(ini.DefaultSection)}
 
 	// Read all configuration parameters ensuring the destination
 	// struct member has the same default value as the commandline
 	// flags
-	opts.BinDirectory = s.Key("bin_directory").MustString("")
-	opts.Directory = s.Key("backup_directory").MustString("/var/backups/postgresql")
-	mode = s.Key("backup_file_mode").MustString("0600")
-	timeFormat := s.Key("timestamp_format").MustString("rfc3339")
-	opts.Host = s.Key("host").MustString("")
-	opts.Port = s.Key("port").MustInt(0)
-	opts.Username = s.Key("user").MustString("")
-	opts.ConnDb = s.Key("dbname").MustString("")
-	opts.ExcludeDbs = s.Key("exclude_dbs").Strings(",")
-	opts.Dbnames = s.Key("include_dbs").Strings(",")
-	opts.WithTemplates = s.Key("with_templates").MustBool(false)
-	opts.WithRolePasswords = s.Key("dump_role_passwords").MustBool(true)
-	opts.DumpOnly = s.Key("dump_only").MustBool(false)
-	format = s.Key("format").MustString("custom")
-	opts.DirJobs = s.Key("parallel_backup_jobs").MustInt(1)
-	opts.CompressLevel = s.Key("compress_level").MustInt(-1)
-	opts.Jobs = s.Key("jobs").MustInt(1)
-	opts.PauseTimeout = s.Key("pause_timeout").MustInt(3600)
-	purgeInterval = s.Key("purge_older_than").MustString("30")
-	purgeKeep = s.Key("purge_min_keep").MustString("0")
-	opts.SumAlgo = s.Key("checksum_algorithm").MustString("none")
-	opts.PreHook = s.Key("pre_backup_hook").MustString("")
-	opts.PostHook = s.Key("post_backup_hook").MustString("")
-	opts.Encrypt = s.Key("encrypt").MustBool(false)
-	opts.CipherPassphrase = s.Key("cipher_pass").MustString("")
-	opts.CipherPublicKey = s.Key("cipher_public_key").MustString("")
-	opts.CipherPrivateKey = s.Key("cipher_private_key").MustString("")
-	opts.EncryptKeepSrc = s.Key("encrypt_keep_source").MustBool(false)
-	opts.UniformTimestamp = s.Key("uniform_timestamp").MustBool(false)
+	opts.BinDirectory = g.str("bin_directory")
+	opts.Directory = g.str("backup_directory")
+	mode = g.str("backup_file_mode")
+	timeFormat := g.str("timestamp_format")
+	opts.Host = g.str("host")
+	opts.Port = g.integer("port")
+	opts.Username = g.str("user")
+	opts.ConnDb = g.str("dbname")
+	opts.ExcludeDbs = g.list("exclude_dbs")
+	opts.Dbnames = g.list("include_dbs")
+	opts.WithTemplates = g.boolean("with_templates")
+	opts.WithRolePasswords = g.boolean("dump_role_passwords")
+	opts.DumpOnly = g.boolean("dump_only")
+	format = g.str("format")
+	opts.DirJobs = g.integer("parallel_backup_jobs")
+	opts.CompressLevel = g.integer("compress_level")
+	opts.Jobs = g.integer("jobs")
+	opts.PauseTimeout = g.integer("pause_timeout")
+	purgeInterval = g.str("purge_older_than")
+	purgeKeep = g.str("purge_min_keep")
+	opts.SumAlgo = g.str("checksum_algorithm")
+	opts.PreHook = g.str("pre_backup_hook")
+	opts.PostHook = g.str("post_backup_hook")
+	opts.Encrypt = g.boolean("encrypt")
+	opts.CipherPassphrase = g.str("cipher_pass")
+	opts.CipherPublicKey = g.str("cipher_public_key")
+	opts.CipherPrivateKey = g.str("cipher_private_key")
+	opts.EncryptKeepSrc = g.boolean("encrypt_keep_source")
+	opts.UniformTimestamp = g.boolean("uniform_timestamp")
 
-	opts.Upload = s.Key("upload").MustString("none")
-	opts.UploadPrefix = s.Key("upload_prefix").MustString("")
-	opts.DeleteUploaded = s.Key("delete_uploaded").MustBool(false)
-	opts.PurgeRemote = s.Key("purge_remote").MustBool(false)
+	opts.Upload = g.str("upload")
+	opts.UploadPrefix = g.str("upload_prefix")
+	opts.DeleteUploaded = g.boolean("delete_uploaded")
+	opts.PurgeRemote = g.boolean("purge_remote")
 
-	opts.B2Bucket = s.Key("b2_bucket").MustString("")
-	opts.B2KeyID = s.Key("b2_key_id").MustString("")
-	opts.B2AppKey = s.Key("b2_app_key").MustString("")
-	opts.B2ForcePath = s.Key("b2_force_path").MustBool(false)
-	opts.B2ConcurrentConnections = s.Key("b2_concurrent_connections").MustInt(5)
+	opts.B2Bucket = g.str("b2_bucket")
+	opts.B2KeyID = g.str("b2_key_id")
+	opts.B2AppKey = g.str("b2_app_key")
+	opts.B2ForcePath = g.boolean("b2_force_path")
+	opts.B2ConcurrentConnections = g.integer("b2_concurrent_connections")
 
-	opts.S3Region = s.Key("s3_region").MustString("")
-	opts.S3Bucket = s.Key("s3_bucket").MustString("")
-	opts.S3EndPoint = s.Key("s3_endpoint").MustString("")
-	opts.S3Profile = s.Key("s3_profile").MustString("")
-	opts.S3KeyID = s.Key("s3_key_id").MustString("")
-	opts.S3Secret = s.Key("s3_secret").MustString("")
-	opts.S3ForcePath = s.Key("s3_force_path").MustBool(false)
-	opts.S3DisableTLS = !s.Key("s3_tls").MustBool(true)
+	opts.S3Region = g.str("s3_region")
+	opts.S3Bucket = g.str("s3_bucket")
+	opts.S3EndPoint = g.str("s3_endpoint")
+	opts.S3Profile = g.str("s3_profile")
+	opts.S3KeyID = g.str("s3_key_id")
+	opts.S3Secret = g.str("s3_secret")
+	opts.S3ForcePath = g.boolean("s3_force_path")
+	opts.S3DisableTLS = !g.boolean("s3_tls")
 
-	opts.SFTPHost = s.Key("sftp_host").MustString("")
-	opts.SFTPPort = s.Key("sftp_port").MustString("")
-	opts.SFTPUsername = s.Key("sftp_user").MustString("")
-	opts.SFTPPassword = s.Key("sftp_password").MustString("")
-	opts.SFTPDirectory = s.Key("sftp_directory").MustString("")
-	opts.SFTPIdentityFile = s.Key("sftp_identity").MustString("")
-	opts.SFTPIgnoreKnownHosts = s.Key("sftp_ignore_hostkey").MustBool(false)
+	opts.SFTPHost = g.str("sftp_host")
+	opts.SFTPPort = g.str("sftp_port")
+	opts.SFTPUsername = g.str("sftp_user")
+	opts.SFTPPassword = g.str("sftp_password")
+	opts.SFTPDirectory = g.str("sftp_directory")
+	opts.SFTPIdentityFile = g.str("sftp_identity")
+	opts.SFTPIgnoreKnownHosts = g.boolean("sftp_ignore_hostkey")
 
-	opts.GCSBucket = s.Key("gcs_bucket").MustString("")
-	opts.GCSEndPoint = s.Key("gcs_endpoint").MustString("")
-	opts.GCSCredentialsFile = s.Key("gcs_keyfile").MustString("")
+	opts.GCSBucket = g.str("gcs_bucket")
+	opts.GCSEndPoint = g.str("gcs_endpoint")
+	opts.GCSCredentialsFile = g.str("gcs_keyfile")
 
-	opts.AzureContainer = s.Key("azure_container").MustString("")
-	opts.AzureAccount = s.Key("azure_account").MustString("")
-	opts.AzureKey = s.Key("azure_key").MustString("")
-	opts.AzureEndpoint = s.Key("azure_endpoint").MustString("blob.core.windows.net")
+	opts.AzureContainer = g.str("azure_container")
+	opts.AzureAccount = g.str("azure_account")
+	opts.AzureKey = g.str("azure_key")
+	opts.AzureEndpoint = g.str("azure_endpoint")
+
+	if g.err != nil {
+		return opts, g.err
+	}
 
 	// Validate mode and convert to int
 	m, err := validateMode(mode)
@@ -986,7 +1098,7 @@ func LoadConfigurationFile(path string, l *logger.LevelLog) (Options, error) {
 	}
 
 	// Parse the pg_dump options as a list of args
-	words, err := shlex.Split(s.Key("pg_dump_options").String(), true)
+	words, err := shlex.Split(g.str("pg_dump_options"), true)
 	if err != nil {
 		return opts, fmt.Errorf("unable to parse pg_dump_options: %w", err)
 	}

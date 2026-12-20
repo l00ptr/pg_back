@@ -762,6 +762,16 @@ func TestLoadConfigurationFile(t *testing.T) {
 			false,
 			DefaultOptions(),
 		},
+		{
+			[]string{"with_templates = maybe"},
+			true,
+			DefaultOptions(),
+		},
+		{
+			[]string{"jobs = x"},
+			true,
+			DefaultOptions(),
+		},
 		{ // ini.v1 booleans are still accepted
 			[]string{"with_templates = on", "s3_tls = 0"},
 			false,
