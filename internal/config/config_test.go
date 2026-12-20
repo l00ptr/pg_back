@@ -29,7 +29,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -750,15 +752,25 @@ func TestLoadConfigurationFile(t *testing.T) {
 				B2ConcurrentConnections: 5,
 			},
 		},
-		{
+		{ // the timestamp format is forced to legacy on windows
 			[]string{"timestamp_format = wrong"},
-			true,
+			runtime.GOOS != "windows",
 			DefaultOptions(),
 		},
-		{ // with an error output is the default
+		{ // an empty file gives the defaults
 			[]string{},
-			true,
+			false,
 			DefaultOptions(),
+		},
+		{ // ini.v1 booleans are still accepted
+			[]string{"with_templates = on", "s3_tls = 0"},
+			false,
+			func() Options {
+				o := DefaultOptions()
+				o.WithTemplates = true
+				o.S3DisableTLS = true
+				return o
+			}(),
 		},
 		{
 			[]string{
@@ -857,41 +869,49 @@ func TestLoadConfigurationFile(t *testing.T) {
 
 	for i, st := range tests {
 		t.Run(fmt.Sprintf("%v", i), func(t *testing.T) {
-
-			// create a temporary file to feed the function
-			f, err := os.CreateTemp("", "test")
-			if err != nil {
-				t.Errorf("could not setup test: %v\n", err)
-			}
-			for _, l := range st.params {
-				if _, err := fmt.Fprintf(f, "%s\n", l); err != nil {
-					t.Errorf("could not write data to test file: %v", err)
-				}
-			}
-			if err := f.Close(); err != nil {
-				t.Errorf("could not close test file: %v", err)
-			}
-
-			remove := func() {
-				if err := os.Remove(f.Name()); err != nil {
-					t.Errorf("could not remove test file: %v", err)
-				}
-			}
-			if st.fail {
-				remove()
-			} else {
-				defer remove()
-			}
-
-			var got Options
-			got, err = LoadConfigurationFile(f.Name(), logger.NewLevelLog())
-			if err != nil && !st.fail {
-				t.Errorf("expected an error: %s", err)
-			}
-			if diff := cmp.Diff(st.want, got, cmpopts.EquateEmpty()); diff != "" {
-				t.Errorf("loadConfigurationFile() mismatch (-want +got):\n%s", diff)
-			}
+			got, err := LoadConfigurationFile(writeConfigFile(t, st.params), logger.NewLevelLog())
+			checkLoadConfigurationFile(t, st.fail, st.want, got, err)
 		})
+	}
+}
+
+func TestLoadConfigurationFileMissing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.conf")
+	if _, err := LoadConfigurationFile(path, logger.NewLevelLog()); err == nil {
+		t.Errorf("expected an error with a missing configuration file")
+	}
+}
+
+// writeConfigFile writes lines to a temporary configuration file and returns
+// its path.
+func writeConfigFile(t *testing.T, lines []string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "pg_back.conf")
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("could not write test configuration file: %v", err)
+	}
+
+	return path
+}
+
+func checkLoadConfigurationFile(t *testing.T, fail bool, want, got Options, err error) {
+	t.Helper()
+
+	if fail {
+		if err == nil {
+			t.Errorf("expected an error, got none")
+		}
+		return
+	}
+
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("LoadConfigurationFile() mismatch (-want +got):\n%s", diff)
 	}
 }
 
